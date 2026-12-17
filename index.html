@@ -1042,7 +1042,7 @@ const hashPw = p => sha256('thupsor|' + p);
 /* ย่อรูปให้เล็กที่สุดก่อนอัปโหลด (ประหยัดพื้นที่): ลดขนาดภาพและคุณภาพทีละขั้นจนไฟล์ไม่เกิน IMG_TARGET_KB
    ปรับตัวเลขได้: IMG_TARGET_KB เล็กลง = ไฟล์เล็กลงแต่ภาพหยาบขึ้น / IMG_MAX_PX = ด้านยาวสุดเริ่มต้น / IMG_MIN_PX = เล็กสุดที่ยอมลด */
 const IMG_TARGET_KB = 80, IMG_MAX_PX = 1024, IMG_MIN_PX = 480;
-function resizeImage(file) {
+function resizeImage(file, targetKB = IMG_TARGET_KB, maxPx = IMG_MAX_PX) {
   return new Promise((res, rej) => {
     const img = new Image(), url = URL.createObjectURL(file);
     img.onload = async () => {
@@ -1054,10 +1054,10 @@ function resizeImage(file) {
         c.toBlob(r, 'image/jpeg', q);
       });
       let best = null;
-      for (let m = IMG_MAX_PX; m >= IMG_MIN_PX; m = Math.round(m * 0.8)) {
+      for (let m = maxPx; m >= IMG_MIN_PX; m = Math.round(m * 0.8)) {
         for (const q of [0.7, 0.6, 0.5, 0.4]) {
           const b = await enc(m, q); if (!b) continue;
-          best = b; if (b.size <= IMG_TARGET_KB * 1024) return res(b);
+          best = b; if (b.size <= targetKB * 1024) return res(b);
         }
       }
       best ? res(best) : rej(new Error('ย่อรูปไม่สำเร็จ'));
@@ -1110,20 +1110,32 @@ async function upCloudinary(blob) {
   if (!j.secure_url) throw new Error((j.error && j.error.message) || 'HTTP ' + r.status);
   return j.secure_url;
 }
+/* ตัวสำรองสุดท้าย: ถ้าเซิร์ฟเวอร์รูปล่มทั้งหมด เก็บรูป (ย่อให้เล็กมาก) ไว้ในฐานข้อมูล Firebase เดิมของระบบ จะได้บันทึกข้อมูลได้เสมอ */
+const IMG_INLINE_KB = 45, IMG_INLINE_PX = 720;
+async function inlineImg(file) {
+  const blob = await resizeImage(file, IMG_INLINE_KB, IMG_INLINE_PX);
+  return await new Promise((res, rej) => { const f = new FileReader(); f.onload = () => res(f.result); f.onerror = () => rej(new Error('อ่านรูปไม่ได้')); f.readAsDataURL(blob); });
+}
 async function uploadImg(file) {
   const blob = await resizeImage(file);
   const hosts = [['ImgBB', upImgbb, 2]];
   if (IMG_BACKUP.firebaseStorage) hosts.push(['Firebase', upFirebase, 1]);
-  hosts.push(['FreeImage', upFreeimage, 1]);
   if (IMG_BACKUP.cloudinaryCloud && IMG_BACKUP.cloudinaryPreset) hosts.push(['Cloudinary', upCloudinary, 1]);
+  hosts.push(['FreeImage', upFreeimage, 1]);
   const errs = [];
   for (const [name, fn, tries] of hosts) {
     for (let a = 0; a < tries; a++) {
       try { return await fn(blob); }
-      catch (e) { errs.push(name + ': ' + e.message); if (a + 1 < tries) await new Promise(r => setTimeout(r, 800)); }
+      catch (e) {
+        errs.push(name + ': ' + e.message);
+        if (/maintenance|down/i.test(e.message)) break; /* เซิร์ฟเวอร์แจ้งว่าปิดปรับปรุง ไม่ต้องลองซ้ำ */
+        if (a + 1 < tries) await new Promise(r => setTimeout(r, 800));
+      }
     }
   }
-  throw new Error('อัปโหลดรูปไม่สำเร็จในทุกเซิร์ฟเวอร์ (' + errs.join(' | ') + ') กรุณาลองใหม่ภายหลัง');
+  try { const u = await inlineImg(file); toast('เซิร์ฟเวอร์รูปใช้ไม่ได้ชั่วคราว ระบบเก็บรูปไว้ในฐานข้อมูลแทน (ภาพเล็กลง)', 'warn'); return u; }
+  catch (e) { errs.push('ฐานข้อมูล: ' + e.message); }
+  throw new Error('อัปโหลดรูปไม่สำเร็จ (' + errs.join(' | ') + ') กรุณาลองใหม่ภายหลัง');
 }
 function gps(latId, lngId) {
   if (!navigator.geolocation) return toast('อุปกรณ์นี้ไม่รองรับ GPS', 'err');
