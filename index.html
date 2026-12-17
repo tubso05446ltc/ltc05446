@@ -736,6 +736,7 @@ th.v-act{background:#f4f8f6}
 
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-storage-compat.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
@@ -1038,27 +1039,91 @@ async function sha256(str) {
 const hashPw = p => sha256('thupsor|' + p);
 
 /* ---------- images (ImgBB) ---------- */
-function resizeImage(file, max = 1280, q = 0.82) {
+/* ย่อรูปให้เล็กที่สุดก่อนอัปโหลด (ประหยัดพื้นที่): ลดขนาดภาพและคุณภาพทีละขั้นจนไฟล์ไม่เกิน IMG_TARGET_KB
+   ปรับตัวเลขได้: IMG_TARGET_KB เล็กลง = ไฟล์เล็กลงแต่ภาพหยาบขึ้น / IMG_MAX_PX = ด้านยาวสุดเริ่มต้น / IMG_MIN_PX = เล็กสุดที่ยอมลด */
+const IMG_TARGET_KB = 80, IMG_MAX_PX = 1024, IMG_MIN_PX = 480;
+function resizeImage(file) {
   return new Promise((res, rej) => {
     const img = new Image(), url = URL.createObjectURL(file);
-    img.onload = () => {
-      let w = img.width, h = img.height; const r = Math.min(1, max / Math.max(w, h));
-      w = Math.round(w * r); h = Math.round(h * r);
-      const c = document.createElement('canvas'); c.width = w; c.height = h;
-      c.getContext('2d').drawImage(img, 0, 0, w, h); URL.revokeObjectURL(url);
-      c.toBlob(b => b ? res(b) : rej(new Error('ย่อรูปไม่สำเร็จ')), 'image/jpeg', q);
+    img.onload = async () => {
+      URL.revokeObjectURL(url);
+      const enc = (m, q) => new Promise(r => {
+        const k = Math.min(1, m / Math.max(img.width, img.height));
+        const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+        const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(img, 0, 0, c.width, c.height);
+        c.toBlob(r, 'image/jpeg', q);
+      });
+      let best = null;
+      for (let m = IMG_MAX_PX; m >= IMG_MIN_PX; m = Math.round(m * 0.8)) {
+        for (const q of [0.7, 0.6, 0.5, 0.4]) {
+          const b = await enc(m, q); if (!b) continue;
+          best = b; if (b.size <= IMG_TARGET_KB * 1024) return res(b);
+        }
+      }
+      best ? res(best) : rej(new Error('ย่อรูปไม่สำเร็จ'));
     };
     img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('อ่านไฟล์รูปไม่ได้ (รองรับ JPG/PNG)')); };
     img.src = url;
   });
 }
+/* เซิร์ฟเวอร์รูปสำรอง: ถ้า ImgBB ล่ม ระบบจะสลับไปตัวถัดไปอัตโนมัติ (ImgBB -> Firebase Storage -> FreeImage -> Cloudinary)
+   Cloudinary: ถ้าต้องการใช้ ให้ใส่ cloudName และ uploadPreset (แบบ Unsigned) ด้านล่าง ถ้าเว้นว่างระบบจะข้ามตัวนี้ */
+const IMG_BACKUP = {
+  firebaseStorage: true,   /* สำรองที่ Firebase Storage (ต้องเปิด Storage + แพ็กเกจ Blaze ในโปรเจกต์ ถ้ายังไม่พร้อมระบบจะข้ามไปตัวถัดไปเอง) */
+  freeimageKey: "6d207e02198a847aa98d0a2a901485a5",
+  cloudinaryCloud: "",
+  cloudinaryPreset: ""
+};
+async function fetchT(url, opt, ms = 30000) {
+  const ac = new AbortController(), t = setTimeout(() => ac.abort(), ms);
+  try { return await fetch(url, { ...opt, signal: ac.signal }); }
+  catch (e) { throw new Error(e.name === 'AbortError' ? 'หมดเวลาเชื่อมต่อ' : (e.message || 'เชื่อมต่อไม่ได้')); }
+  finally { clearTimeout(t); }
+}
+async function upImgbb(blob) {
+  const fd = new FormData(); fd.append('image', blob, 'photo.jpg');
+  const r = await fetchT('https://api.imgbb.com/1/upload?key=' + IMGBB_API_KEY, { method: 'POST', body: fd });
+  const j = await r.json().catch(() => ({}));
+  if (!j.success) throw new Error((j.error && j.error.message) || 'HTTP ' + r.status);
+  return j.data.display_url || j.data.url;
+}
+async function upFirebase(blob) {
+  if (!window.firebase || !firebase.storage) throw new Error('ไม่ได้โหลด Firebase Storage');
+  const path = 'homecare/' + Date.now() + '_' + Math.random().toString(36).slice(2, 8) + '.jpg';
+  const task = firebase.storage().ref(path).put(blob, { contentType: 'image/jpeg' });
+  const timer = setTimeout(() => { try { task.cancel(); } catch (e) {} }, 30000);
+  try { const snap = await task; return await snap.ref.getDownloadURL(); }
+  catch (e) { throw new Error(e.code === 'storage/canceled' ? 'หมดเวลาเชื่อมต่อ' : (e.code || e.message || 'อัปโหลดไม่ได้')); }
+  finally { clearTimeout(timer); }
+}
+async function upFreeimage(blob) {
+  const fd = new FormData(); fd.append('key', IMG_BACKUP.freeimageKey); fd.append('action', 'upload'); fd.append('format', 'json'); fd.append('source', blob, 'photo.jpg');
+  const r = await fetchT('https://freeimage.host/api/1/upload', { method: 'POST', body: fd });
+  const j = await r.json().catch(() => ({}));
+  if (!(j.status_code === 200 && j.image)) throw new Error((j.error && j.error.message) || 'HTTP ' + r.status);
+  return j.image.display_url || j.image.url;
+}
+async function upCloudinary(blob) {
+  const fd = new FormData(); fd.append('file', blob, 'photo.jpg'); fd.append('upload_preset', IMG_BACKUP.cloudinaryPreset);
+  const r = await fetchT('https://api.cloudinary.com/v1_1/' + IMG_BACKUP.cloudinaryCloud + '/image/upload', { method: 'POST', body: fd });
+  const j = await r.json().catch(() => ({}));
+  if (!j.secure_url) throw new Error((j.error && j.error.message) || 'HTTP ' + r.status);
+  return j.secure_url;
+}
 async function uploadImg(file) {
   const blob = await resizeImage(file);
-  const fd = new FormData(); fd.append('image', blob, 'photo.jpg');
-  const r = await fetch('https://api.imgbb.com/1/upload?key=' + IMGBB_API_KEY, { method: 'POST', body: fd });
-  const j = await r.json();
-  if (!j.success) throw new Error((j.error && j.error.message) || 'อัปโหลดรูปไม่สำเร็จ');
-  return j.data.display_url || j.data.url;
+  const hosts = [['ImgBB', upImgbb, 2]];
+  if (IMG_BACKUP.firebaseStorage) hosts.push(['Firebase', upFirebase, 1]);
+  hosts.push(['FreeImage', upFreeimage, 1]);
+  if (IMG_BACKUP.cloudinaryCloud && IMG_BACKUP.cloudinaryPreset) hosts.push(['Cloudinary', upCloudinary, 1]);
+  const errs = [];
+  for (const [name, fn, tries] of hosts) {
+    for (let a = 0; a < tries; a++) {
+      try { return await fn(blob); }
+      catch (e) { errs.push(name + ': ' + e.message); if (a + 1 < tries) await new Promise(r => setTimeout(r, 800)); }
+    }
+  }
+  throw new Error('อัปโหลดรูปไม่สำเร็จในทุกเซิร์ฟเวอร์ (' + errs.join(' | ') + ') กรุณาลองใหม่ภายหลัง');
 }
 function gps(latId, lngId) {
   if (!navigator.geolocation) return toast('อุปกรณ์นี้ไม่รองรับ GPS', 'err');
