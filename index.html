@@ -1710,6 +1710,9 @@ function photoAdd(inputEl) {
   inputEl.value = ''; photoPreview();
 }
 const VF_URL = new WeakMap();
+/* จำลิงก์รูปที่อัปโหลดสำเร็จแล้ว ถ้าบันทึกพลาดแล้วกดบันทึกซ้ำ จะไม่อัปโหลดรูปเดิมซ้ำ (ประหยัดพื้นที่) */
+const VF_UP = new WeakMap();
+async function uploadImgOnce(f) { let u = VF_UP.get(f); if (!u) { u = await uploadImg(f); VF_UP.set(f, u); } return u; }
 function photoPreview() {
   const t = $('vThumbs'); if (!t) return;
   const url = f => { let u = VF_URL.get(f); if (!u) { u = URL.createObjectURL(f); VF_URL.set(f, u); } return u; };
@@ -1780,7 +1783,7 @@ async function saveVisit() {
   const btn = $('vSave'); btn.disabled = true; btn.textContent = 'กำลังบันทึก...';
   try {
     const urls = [...VPH.keep];
-    for (let i = 0; i < VPH.files.length; i++) { btn.textContent = `อัปโหลดรูป ${i + 1}/${VPH.files.length}...`; urls.push(await uploadImg(VPH.files[i])); }
+    for (let i = 0; i < VPH.files.length; i++) { btn.textContent = `อัปโหลดรูป ${i + 1}/${VPH.files.length}...`; urls.push(await uploadImgOnce(VPH.files[i])); }
     const refer = $('vRefer').checked;
     const data = {
       elderId, date, time: val('vTime'), timeEnd: val('vTimeEnd'), type: val('vType'), cmId: val('vCm'), cgId: val('vCg'),
